@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+
+
+UNREFERENCED_HEADS = "heads(all()) ~ (bookmarks() | remote_bookmarks() | tags() | working_copies())"
 
 
 class StateError(Exception):
@@ -132,7 +136,7 @@ def check_closeout(root: Path, target: str, keep: set[str], retired_paths: list[
     if root.resolve() not in workspaces.values():
         raise StateError("current workspace is not registered")
 
-    orphans = jj(root, "log", "-r", "heads(all()) ~ (bookmarks() | tags() | working_copies())", "--no-graph", "-T", 'commit_id ++ "\n"')
+    orphans = jj(root, "log", "-r", UNREFERENCED_HEADS, "--no-graph", "-T", 'commit_id ++ "\n"')
     retained_heads = {revision_id(root, revision, True) for revision in keep_heads}
     if set(orphans.splitlines()) - retained_heads:
         raise StateError("unreferenced heads remain; classify and preserve unique work before cleanup")
@@ -215,8 +219,16 @@ def external_state_path(root: Path, path: Path) -> Path:
     return path
 
 
+def state_digest(state: dict) -> str:
+    # 수동 편집과 자동화 실수를 감지한다. 인증이나 권한 검사는 아니다.
+    payload = {key: value for key, value in state.items() if key != "checksum"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def write_state(path: Path, state: dict, *, create: bool = False) -> None:
     # 로컬 경로와 보존 ID는 private 파일로만 남긴다. 시작 기록은 덮어쓰지 않는다.
+    state["integrity_required"] = True
+    state["checksum"] = state_digest(state)
     if create:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as output:
             json.dump(state, output, indent=2)
@@ -250,17 +262,24 @@ def start_session(root: Path, path: Path) -> None:
         "main": target, "working_copy": current,
         "inherited": jj(root, "log", "-r", "@", "--no-graph", "-T", "empty") != "true" or jj(root, "log", "-r", "parents(@)", "--no-graph", "-T", "commit_id") != target,
         "workspaces": workspaces, "worktrees": git_worktrees(root),
-        "heads": jj(root, "log", "-r", "heads(all()) ~ (bookmarks() | tags() | working_copies())", "--no-graph", "-T", 'commit_id ++ "\n"').splitlines(),
+        "heads": jj(root, "log", "-r", UNREFERENCED_HEADS, "--no-graph", "-T", 'commit_id ++ "\n"').splitlines(),
         "tags": refs(root, "tag"), "bookmarks": refs(root, "bookmark"), "owned_paths": [],
     }
     write_state(path, state, create=True)
+    if state["heads"] or len(workspaces) > 1 or len(state["worktrees"]) > 1:
+        print("Pre-existing VCS entries detected; inspect audit and preserve unrelated work", file=sys.stderr)
 
 
-def load_session(root: Path, path: Path) -> dict:
+def load_session(root: Path, path: Path, *, allow_finished: bool = False) -> dict:
     state = json.loads(path.read_text(encoding="utf-8"))
     if state.get("schema_version") != 1 or state.get("root") != str(root):
         raise StateError("session belongs to a different repository or schema")
-    if state.get("finished"):
+    if "checksum" in state or state.get("integrity_required"):
+        if state["checksum"] != state_digest(state):
+            raise StateError("session changed outside the workflow; restore the original private record")
+    else:
+        print("Legacy session without checksum; verify the original baseline before resuming", file=sys.stderr)
+    if state.get("finished") and not allow_finished:
         raise StateError("session is already finished; start a new task")
     if load_policy(root) != (state["bookmark"], state["base"]):
         raise StateError("VCS policy changed during the task; do not move the history checkpoint")
@@ -272,7 +291,8 @@ def own_copy(root: Path, state: dict, path: Path) -> None:
     protected = [root, *[Path(row["path"]) for row in state["workspaces"].values()], *map(Path, state["worktrees"])]
     if path.exists() or path.is_symlink() or any(path.resolve().is_relative_to(p) or p.is_relative_to(path.resolve()) for p in protected):
         raise StateError("register only a new external task copy before creating it")
-    if str(path) in state["owned_paths"]:
+    if any(path.resolve().is_relative_to(Path(existing).resolve()) or
+           Path(existing).resolve().is_relative_to(path.resolve()) for existing in state["owned_paths"]):
         raise StateError("task copy is already registered")
     state["owned_paths"].append(str(path))
 
@@ -301,7 +321,68 @@ def integrate_session(root: Path, state: dict, revision: str, remote: str | None
     state["candidate"] = target
 
 
-def finish_session(root: Path, state: dict) -> None:
+def audit_session(root: Path, state: dict, keep: list[str]) -> dict:
+    # 진단은 snapshot을 만들지 않는다. finish에서 실제 작업 사본을 다시 확인한다.
+    current = refs(root, "bookmark")
+    added = current.keys() - state["bookmarks"].keys()
+    if set(keep) - added:
+        raise StateError("retain only exact new bookmark names")
+    target = state.get("candidate")
+    candidates = [name for name in added if current[name] == target]
+    # 미출고 결과를 직접 가리키는 유일한 로컬 북마크는 보존한다.
+    local = set()
+    if (len(candidates) == 1 and state["bookmark"] in current
+            and not is_ancestor(root, target, current[state["bookmark"]])):
+        local.update(candidates)
+    heads = set(jj(root, "log", "-r", UNREFERENCED_HEADS, "--no-graph", "-T",
+                   'commit_id ++ "\n"').splitlines())
+    initial = set(state["heads"])
+    spaces = workspace_inventory(root)
+    paths = [Path(p) for p in state["owned_paths"]]
+    git_paths = set(git_worktrees(root))
+    inherited_git = set(state["worktrees"])
+    extra = sorted(added - local - set(keep))
+    pending = {
+        "unreferenced heads": sorted(heads - initial),
+        "unclassified bookmarks": extra,
+        "secondary workspaces": sorted(spaces.keys() - state["workspaces"].keys()),
+        "Git worktrees": sorted(git_paths - inherited_git),
+        "owned path still exists": [str(p) for p in paths if p.exists() or p.is_symlink()],
+    }
+    return {
+        "pending": pending,
+        "inherited_heads": sorted(heads & initial),
+        "inherited_git_worktrees": sorted(inherited_git - {str(root)}),
+        "retained_bookmarks": sorted(local | set(keep)),
+        "inherited_workspaces": sorted(name for name, row in state["workspaces"].items()
+                                       if row["path"] != str(root)),
+    }
+
+
+def inherited_copy(root: Path, state: dict, target: str, main: str) -> str | None:
+    """기존 작업이 실제로 통합된 경우에만 빈 후속 사본으로 마감할 수 있다."""
+    if not state["inherited"]:
+        return None
+    original = state["working_copy"]
+    if revision_id(root, "@", True) == original or not is_ancestor(root, target, main):
+        return original
+    # 미출고 로컬 결과 위에 있던 빈 사본은 부모가 모두 통합되면 보호가 끝난다.
+    if jj(root, "log", "-r", original, "--no-graph", "-T", "empty") == "true":
+        if not jj(root, "log", "-r", f"parents({original}) ~ ::{target}", "--no-graph", "-T", "commit_id"):
+            return None
+    # 동시 작업이 설명만 바꿔 출고된 경우에도 같은 change, 부모와 전체 트리를 요구한다.
+    template = r'change_id ++ " " ++ parents.map(|p| p.commit_id()).join(" ")'
+    identity = jj(root, "log", "-r", original, "--no-graph", "-T", template)
+    change = identity.split(" ", 1)[0]
+    matches = jj(root, "log", "-r", f"::{target} & change_id({change})", "--no-graph",
+                 "-T", 'commit_id ++ "\n"').splitlines()
+    if len(matches) == 1 and jj(root, "log", "-r", matches[0], "--no-graph", "-T", template) == identity:
+        if not jj(root, "diff", "--from", original, "--to", matches[0], "--name-only"):
+            return None
+    return original
+
+
+def finish_session(root: Path, state: dict, keep: list[str]) -> None:
     target = state.get("candidate")
     if not target:
         raise StateError("validate the completed candidate with integrate before finishing")
@@ -328,19 +409,27 @@ def finish_session(root: Path, state: dict) -> None:
                 raise StateError("pre-existing secondary work changed; preserve and classify concurrent work")
     if not set(state["worktrees"]).issubset(git_worktrees(root)):
         raise StateError("a pre-existing Git worktree registration was removed")
-    check_closeout(root, target, set(state["workspaces"]), [Path(p) for p in state["owned_paths"]], state["working_copy"] if state["inherited"] else None, state["heads"], [Path(p) for p in state["worktrees"]])
+    report = audit_session(root, state, keep)
+    pending = [f"{key} ({len(items)})" for key, items in report["pending"].items() if items]
+    if pending:
+        raise StateError("remaining " + ", ".join(pending) + "; run audit for private details")
+    state["retained_bookmarks"] = report["retained_bookmarks"]
+    check_closeout(root, target, set(state["workspaces"]), [Path(p) for p in state["owned_paths"]], inherited_copy(root, state, target, current_main), state["heads"], [Path(p) for p in state["worktrees"]])
     state["finished"] = True
 
 
 def session_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Local agent task lifecycle; no automatic deletion or publication")
-    parser.add_argument("action", choices=("start", "resume", "own", "integrate", "finish"))
+    parser.add_argument("action", choices=("start", "resume", "own", "integrate", "audit", "finish"))
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--state", type=Path, default=os.environ.get("AI_FIRST_VCS_SESSION"))
     parser.add_argument("--path", type=Path)
+    parser.add_argument("--keep-bookmark", action="append", default=[])
     parser.add_argument("--revision")
     parser.add_argument("--remote")
     args = parser.parse_args(argv)
+    if args.keep_bookmark and args.action not in {"audit", "finish"}:
+        parser.error("--keep-bookmark is only valid for audit and finish")
     if not args.state:
         parser.error("--state or AI_FIRST_VCS_SESSION is required")
     if (args.action == "own") != bool(args.path) or (args.action == "integrate") != bool(args.revision) or (args.remote and args.action != "integrate"):
@@ -366,7 +455,11 @@ def session_main(argv: list[str]) -> int:
             elif args.action == "integrate":
                 integrate_session(root, state, args.revision, args.remote)
             elif args.action == "finish":
-                finish_session(root, state)
+                finish_session(root, state, args.keep_bookmark)
+            elif args.action == "audit":
+                report = audit_session(root, state, args.keep_bookmark)
+                print(json.dumps(report, indent=2))
+                return int(any(report["pending"].values()))
             write_state(path, state)
     except (StateError, OSError, ValueError, KeyError, TypeError) as error:
         # private manifest의 원문이나 경로를 오류 메시지로 노출하지 않는다.
@@ -377,9 +470,40 @@ def session_main(argv: list[str]) -> int:
     return 0
 
 
+def audit_batch(argv: list[str]) -> int:
+    """명시적으로 넘긴 종료 기록만 다시 읽는다. 후속 작업의 변경은 정리 권한이 아니다."""
+    parser = argparse.ArgumentParser(description=audit_batch.__doc__)
+    parser.add_argument("sessions", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+    reports = []
+    seen = set()
+    for path in args.sessions:
+        try:
+            root = Path(json.loads(path.read_text(encoding="utf-8"))["root"]).resolve()
+            state = load_session(root, external_state_path(root, path), allow_finished=True)
+            if root in seen:
+                raise StateError("duplicate repository")
+            seen.add(root)
+            if not state.get("finished"):
+                raise StateError("session is unfinished")
+            if Path(jj(root, "root")).resolve() != root:
+                raise StateError("canonical workspace is unavailable")
+            report = audit_session(root, state, state.get("retained_bookmarks", []))
+            check_retired_hook_references(root, [Path(p) for p in state["owned_paths"]])
+            ok = not any(report["pending"].values())
+            reports.append({"root": str(root), "ok": ok, **report})
+        except (StateError, OSError, ValueError, KeyError, TypeError) as error:
+            message = str(error) if isinstance(error, StateError) else "cannot verify private session"
+            reports.append({"session": str(path), "ok": False, "error": message})
+    print(json.dumps(reports, indent=2))
+    return int(not all(row["ok"] for row in reports))
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in {"start", "resume", "own", "integrate", "finish"}:
+    if argv and argv[0] == "audit-batch":
+        return audit_batch(argv[1:])
+    if argv and argv[0] in {"start", "resume", "own", "integrate", "audit", "finish"}:
         return session_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)

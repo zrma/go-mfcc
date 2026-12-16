@@ -1,10 +1,10 @@
 {
   "framework": {
-    "digest": "ef142dfeeebd31228ffc92bb5355a5423cf6c9c2e96e6f7c51984302bf8fa80e",
-    "source_commit": "2ab6fc802d3df8c0225ca921a0999cb7be10ae87",
+    "digest": "0399a3b927c790af7b8c4419b4308f1ded1265d6aa063816e61697a386427ede",
+    "source_commit": "02c991fb0cfbe61d464e8fdaa9d09057188683e0",
     "source_kind": "release",
-    "source_revision": "v1.10.5",
-    "version": "1.10.5"
+    "source_revision": "v1.10.6",
+    "version": "1.10.6"
   },
   "framework_inputs": {
     "framework/core/AGENTS.md": "2dd6a0393e8d6dd0008b778157b7a33c7409d115cada23988406fc6e705eb6a6",
@@ -13,26 +13,26 @@
     "framework/profiles/openai-agent-guidance/agent-harness.md": "aaba92eeac0cbbaa8ea70ac4d2f68df90a2cdc5e851a60ddba694d8e4959537f",
     "framework/profiles/public-repository/AGENTS.md": "b07ac20c9e1611c7e98c5978ec385ca0560363c4b3f55f0a84399791aee7c917",
     "framework/profiles/public-repository/agent-harness.md": "4704a09b288b0afb5527c983f52b9ee28b4077c1876fb02c38b43b588b88afd9",
-    "framework/profiles/vcs-closeout/AGENTS.md": "4f7bd93fd1bb77c51c31522c021ed255d429a106dcd0868a3afa75babb3635ff",
-    "framework/profiles/vcs-closeout/agent-harness.md": "758c7f33d9a9531436f8e631543d3f8ecce68bd0466690fd00f7965617cfe4e3",
+    "framework/profiles/vcs-closeout/AGENTS.md": "9653a4f5dd10a5413699735702a5c5ff4d4e5766d964d9add0f926f79ead2bdf",
+    "framework/profiles/vcs-closeout/agent-harness.md": "367bfdd2504c65394efb298a207a13e970193bb5bc5c284673475110d673bfd5",
     "framework/profiles/vcs-jj/AGENTS.md": "2b36df706aa850d0df74c0823ef881b12160f788e6414f136a36fe4126cbe613",
     "framework/profiles/vcs-jj/agent-harness.md": "989884c51bd4f0114de461eaa2cd9927c64c7890ebc1ea7938ee5c6f74137ef7",
     "framework/standalone/check.py": "37e126f57b6be940546e8ca306ae55d572d76717cf9ccfaa9c1148a9526f7403",
-    "src/ai_first/__init__.py": "d134cafc90548ee3be42cfb876283c69446284a314bb0eec9e4f378729bb6531",
+    "src/ai_first/__init__.py": "75f3fb36ceaaa14f0424214f6f4d6faace6830738a4c3e34452659a32c33d766",
     "src/ai_first/__main__.py": "935a1c1166b0c1ea35a82256345000bf2c73ded718d77773bc27a71ecce28f7d",
     "src/ai_first/cli.py": "8ca4a197d802ef6c557a8bfad27994e6f4cdc089cc385e0d3ce2f793b94d762c",
     "src/ai_first/config.py": "429dd098fa823c64c0dc8cba48378efa8e6f1a7788fd3bdc34cf0e6da82f99aa",
     "src/ai_first/coordination.py": "dfb2817814a8449a7f0f405dd34e3884cb90fa9bcbca11ab833a96539460efce",
     "src/ai_first/publication.py": "af2beb3e18671267cb8fb1908239f4073abe8bb86121b01a19f96005b5cc24b6",
     "src/ai_first/render.py": "1202b7e31597074e23142ed36c9a5fefbfad01c5b487da46433996db603a4668",
-    "src/ai_first/vcs.py": "b325ad909e3ac888a3a1bb73c2f1711a32d1f1b1a5abd3d27eca7ee58f43b8ef",
+    "src/ai_first/vcs.py": "b4f8a82646214106aa37f538238634bf0532552539088d995ffeafee0e7cf367",
     "src/ai_first/verification.py": "3569bfb5b15b31e76e6257524ced916d36bd454bc0a054218ebba5d11078b8dc"
   },
   "outputs": {
     ".ai-first/check.py": "37e126f57b6be940546e8ca306ae55d572d76717cf9ccfaa9c1148a9526f7403",
-    ".ai-first/vcs.py": "b325ad909e3ac888a3a1bb73c2f1711a32d1f1b1a5abd3d27eca7ee58f43b8ef",
-    "AGENTS.md": "46a5223b3a0a585735964bd64b1b1bed0204d9a1dc03d3cf25e128dd30abf246",
-    "docs/agent-harness.md": "f3e360eba63c05d4ab6b5e6760153441ac45d0c5cb962fe46717567e9a9ea76c"
+    ".ai-first/vcs.py": "b4f8a82646214106aa37f538238634bf0532552539088d995ffeafee0e7cf367",
+    "AGENTS.md": "51a31b4253845e6a194e2b04df3edef3890ee0d5040578f4bceea67ce34d5dfd",
+    "docs/agent-harness.md": "61d00fe14477a7148523f7b69aba983a125f6f37315c4f52c3f136673bb3e2f4"
   },
   "profiles": [
     "vcs-jj",
@@ -41,7 +41,7 @@
     "vcs-closeout"
   ],
   "repository_inputs": {
-    ".ai-first.toml": "ca2632feed984cd25e1645e1e5408b386aabc153ba9f09573ad30f8757c46e32",
+    ".ai-first.toml": "9b34b262d095ce6d72a4e452c77641ee3f3b46ba2a5da08b91ce1eea4d2c15d4",
     ".ai-first/overlays/agents-first-read.md": "ae5ced0ec0e8f07a0cb14bfd7fa84ec2000d6d1ddedcb0f77e21fc5385a8b545",
     ".ai-first/overlays/agents-project.md": "a4183ede61791205f6e3b156c2cd85db5b3851cfdd41daf293cba33347e24475",
     ".ai-first/overlays/harness-project.md": "b21d0091bab566985daddcf9459c54e42cd7607046d46dd9e5057daf69cb8033"
