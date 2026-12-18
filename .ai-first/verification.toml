@@ -1,0 +1,7 @@
+schema_version = 1
+
+[[checks]]
+id = "native-check"
+argv = ["scripts/check.sh"]
+coverage = ["Go 형식·정적 분석·패키지 테스트"]
+timeout_seconds = 1800

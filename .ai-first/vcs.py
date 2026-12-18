@@ -40,7 +40,7 @@ def jj(root: Path, *args: str) -> str:
     return query(root, "jj", "--no-pager", "--ignore-working-copy", *args)
 
 
-def load_policy(root: Path) -> tuple[str, str | None]:
+def load_policy(root: Path) -> tuple[str, str | None, bool]:
     path = root / ".ai-first.toml"
     try:
         policy = tomllib.loads(path.read_text(encoding="utf-8")).get("vcs", {}) if path.exists() else {}
@@ -54,7 +54,10 @@ def load_policy(root: Path) -> tuple[str, str | None]:
         raise StateError("vcs.bookmark must be a nonempty bookmark name")
     if base is not None and (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)):
         raise StateError("vcs.linear_history_base must be a full lowercase commit ID")
-    return bookmark, base
+    allow = policy.get("allow_extra_bookmarks", False)
+    if not isinstance(allow, bool):
+        raise StateError("vcs.allow_extra_bookmarks must be a boolean")
+    return bookmark, base, allow
 
 
 def revision_id(root: Path, revision: str, native: bool) -> str:
@@ -67,7 +70,7 @@ def revision_id(root: Path, revision: str, native: bool) -> str:
 
 
 def check_history(root: Path, revision: str | None, base: str | None = None) -> tuple[str, bool]:
-    bookmark, policy_base = load_policy(root)
+    bookmark, policy_base, _ = load_policy(root)
     revision = revision or bookmark
     base = base or policy_base
     native = bool(query(root, "jj", "root", optional=True))
@@ -250,7 +253,7 @@ def start_session(root: Path, path: Path) -> None:
     if Path(query(root, "jj", "root")).resolve() != root:
         raise StateError("start from the canonical workspace root")
     query(root, "jj", "status")
-    bookmark, base = load_policy(root)
+    bookmark, base, allow = load_policy(root)
     target, _ = check_history(root, bookmark)
     workspaces = workspace_inventory(root)
     for row in workspaces.values():
@@ -259,7 +262,7 @@ def start_session(root: Path, path: Path) -> None:
     current = revision_id(root, "@", True)
     state = {
         "schema_version": 1, "root": str(root), "bookmark": bookmark, "base": base,
-        "main": target, "working_copy": current,
+        "main": target, "working_copy": current, "allow_extra_bookmarks": allow,
         "inherited": jj(root, "log", "-r", "@", "--no-graph", "-T", "empty") != "true" or jj(root, "log", "-r", "parents(@)", "--no-graph", "-T", "commit_id") != target,
         "workspaces": workspaces, "worktrees": git_worktrees(root),
         "heads": jj(root, "log", "-r", UNREFERENCED_HEADS, "--no-graph", "-T", 'commit_id ++ "\n"').splitlines(),
@@ -281,7 +284,7 @@ def load_session(root: Path, path: Path, *, allow_finished: bool = False) -> dic
         print("Legacy session without checksum; verify the original baseline before resuming", file=sys.stderr)
     if state.get("finished") and not allow_finished:
         raise StateError("session is already finished; start a new task")
-    if load_policy(root) != (state["bookmark"], state["base"]):
+    if load_policy(root)[:2] != (state["bookmark"], state["base"]):
         raise StateError("VCS policy changed during the task; do not move the history checkpoint")
     return state
 
@@ -327,13 +330,9 @@ def audit_session(root: Path, state: dict, keep: list[str]) -> dict:
     added = current.keys() - state["bookmarks"].keys()
     if set(keep) - added:
         raise StateError("retain only exact new bookmark names")
-    target = state.get("candidate")
-    candidates = [name for name in added if current[name] == target]
-    # 미출고 결과를 직접 가리키는 유일한 로컬 북마크는 보존한다.
-    local = set()
-    if (len(candidates) == 1 and state["bookmark"] in current
-            and not is_ancestor(root, target, current[state["bookmark"]])):
-        local.update(candidates)
+    # 작업 도중 설정을 완화해도 현재 세션의 보존 권한은 늘어나지 않는다.
+    if keep and not (state.get("allow_extra_bookmarks") is True and load_policy(root)[2]):
+        raise StateError("extra bookmarks require vcs.allow_extra_bookmarks = true at start and closeout")
     heads = set(jj(root, "log", "-r", UNREFERENCED_HEADS, "--no-graph", "-T",
                    'commit_id ++ "\n"').splitlines())
     initial = set(state["heads"])
@@ -341,7 +340,7 @@ def audit_session(root: Path, state: dict, keep: list[str]) -> dict:
     paths = [Path(p) for p in state["owned_paths"]]
     git_paths = set(git_worktrees(root))
     inherited_git = set(state["worktrees"])
-    extra = sorted(added - local - set(keep))
+    extra = sorted(added - set(keep))
     pending = {
         "unreferenced heads": sorted(heads - initial),
         "unclassified bookmarks": extra,
@@ -353,7 +352,7 @@ def audit_session(root: Path, state: dict, keep: list[str]) -> dict:
         "pending": pending,
         "inherited_heads": sorted(heads & initial),
         "inherited_git_worktrees": sorted(inherited_git - {str(root)}),
-        "retained_bookmarks": sorted(local | set(keep)),
+        "retained_bookmarks": sorted(set(keep)),
         "inherited_workspaces": sorted(name for name, row in state["workspaces"].items()
                                        if row["path"] != str(root)),
     }
