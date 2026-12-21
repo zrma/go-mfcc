@@ -363,7 +363,43 @@ def audit_session(root: Path, state: dict, keep: list[str]) -> dict:
     }
 
 
-def inherited_copy(root: Path, state: dict, target: str, main: str) -> str | None:
+def change_patch(root: Path, commit: str) -> bytes:
+    """단일 부모 변경의 경로, 모드, 문맥, 공백과 바이너리 내용을 비교한다."""
+    parent = revision_id(root, f"parents({commit})", True)
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "--git-dir", jj(root, "git", "root"),
+         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+         "--binary", "--full-index", parent, commit, "--"],
+        cwd=root, capture_output=True,
+    )
+    if result.returncode or not result.stdout:
+        raise StateError("cannot verify a nonempty single-parent patch")
+    # 변경 영역 밖의 파일 내용은 다를 수 있다. 본문의 공백과 줄바꿈은 그대로 둔다.
+    return re.sub(rb"(?m)^index [0-9a-f]{40}\.\.[0-9a-f]{40}(?: [0-7]{6})?\n", b"", result.stdout)
+
+
+def verified_retirements(root: Path, state: dict, current: dict, target: str,
+                         requests: list[list[str]], *, preview: bool = False) -> dict[str, str]:
+    """시작 시점의 정확한 북마크와 기본 이력의 대체 커밋만 연결한다."""
+    retired = {}
+    for name, replacement in requests:
+        old = state["bookmarks"].get(name)
+        if not old or name == state["bookmark"] or name in retired:
+            raise StateError("retire only distinct pre-existing non-default bookmarks")
+        if name in current and (not preview or current[name] != old):
+            raise StateError("retired bookmark must be absent at finish and must not be moved")
+        if not re.fullmatch(r"[0-9a-f]{40}", replacement) or not is_ancestor(root, replacement, target):
+            raise StateError("replacement must be a full commit ID in the candidate history")
+        if old != replacement:
+            if jj(root, "log", "-r", f"parents({old}) ~ ::{target}", "--no-graph", "-T", "commit_id"):
+                raise StateError("retired bookmark has unintegrated parent history")
+            if change_patch(root, old) != change_patch(root, replacement):
+                raise StateError("retired bookmark patch differs from replacement")
+        retired[name] = replacement
+    return retired
+
+
+def inherited_copy(root: Path, state: dict, target: str, main: str, retired: dict[str, str]) -> str | None:
     """기존 작업이 실제로 통합된 경우에만 빈 후속 사본으로 마감할 수 있다."""
     if not state["inherited"]:
         return None
@@ -372,7 +408,9 @@ def inherited_copy(root: Path, state: dict, target: str, main: str) -> str | Non
         return original
     # 미출고 로컬 결과 위에 있던 빈 사본은 부모가 모두 통합되면 보호가 끝난다.
     if jj(root, "log", "-r", original, "--no-graph", "-T", "empty") == "true":
-        if not jj(root, "log", "-r", f"parents({original}) ~ ::{target}", "--no-graph", "-T", "commit_id"):
+        missing = jj(root, "log", "-r", f"parents({original}) ~ ::{target}", "--no-graph",
+                     "-T", 'commit_id ++ "\n"').splitlines()
+        if set(missing) <= {state["bookmarks"][name] for name in retired}:
             return None
     # 동시 작업이 설명만 바꿔 출고된 경우에도 같은 change, 부모와 전체 트리를 요구한다.
     template = r'change_id ++ " " ++ parents.map(|p| p.commit_id()).join(" ")'
@@ -386,7 +424,7 @@ def inherited_copy(root: Path, state: dict, target: str, main: str) -> str | Non
     return original
 
 
-def finish_session(root: Path, state: dict, keep: list[str]) -> None:
+def finish_session(root: Path, state: dict, keep: list[str], requests: list[list[str]]) -> None:
     target = state.get("candidate")
     if not target:
         raise StateError("validate the completed candidate with integrate before finishing")
@@ -395,7 +433,9 @@ def finish_session(root: Path, state: dict, keep: list[str]) -> None:
     current_tags = refs(root, "tag")
     if any(current_tags.get(name) != commit for name, commit in state["tags"].items()):
         raise StateError("pre-existing release tags changed")
-    if any(current_refs.get(name) != commit for name, commit in state["bookmarks"].items() if name != state["bookmark"]):
+    retired = verified_retirements(root, state, current_refs, target, requests)
+    if any(current_refs.get(name) != commit for name, commit in state["bookmarks"].items()
+           if name != state["bookmark"] and name not in retired):
         raise StateError("pre-existing bookmarked history changed")
     current_main = revision_id(root, state["bookmark"], True)
     check_history(root, current_main)
@@ -418,7 +458,9 @@ def finish_session(root: Path, state: dict, keep: list[str]) -> None:
     if pending:
         raise StateError("remaining " + ", ".join(pending) + "; run audit for private details")
     state["retained_bookmarks"] = report["retained_bookmarks"]
-    check_closeout(root, target, set(state["workspaces"]), [Path(p) for p in state["owned_paths"]], inherited_copy(root, state, target, current_main), state["heads"], [Path(p) for p in state["worktrees"]])
+    check_closeout(root, target, set(state["workspaces"]), [Path(p) for p in state["owned_paths"]], inherited_copy(root, state, target, current_main, retired), state["heads"], [Path(p) for p in state["worktrees"]])
+    if retired:
+        state["retired_bookmarks"] = retired
     state["finished"] = True
 
 
@@ -429,9 +471,13 @@ def session_main(argv: list[str]) -> int:
     parser.add_argument("--state", type=Path, default=os.environ.get("AI_FIRST_VCS_SESSION"))
     parser.add_argument("--path", type=Path)
     parser.add_argument("--keep-bookmark", action="append", default=[])
+    parser.add_argument("--retire-bookmark", nargs=2, action="append", default=[],
+                        metavar=("NAME", "REPLACEMENT_SHA"), help="verify an explicitly approved local retirement")
     parser.add_argument("--revision")
     parser.add_argument("--remote")
     args = parser.parse_args(argv)
+    if args.retire_bookmark and args.action not in {"audit", "finish"}:
+        parser.error("--retire-bookmark is only valid for audit and finish")
     if args.keep_bookmark and args.action not in {"audit", "finish"}:
         parser.error("--keep-bookmark is only valid for audit and finish")
     if not args.state:
@@ -459,9 +505,13 @@ def session_main(argv: list[str]) -> int:
             elif args.action == "integrate":
                 integrate_session(root, state, args.revision, args.remote)
             elif args.action == "finish":
-                finish_session(root, state, args.keep_bookmark)
+                finish_session(root, state, args.keep_bookmark, args.retire_bookmark)
             elif args.action == "audit":
                 report = audit_session(root, state, args.keep_bookmark)
+                if args.retire_bookmark:
+                    report["verified_retirements"] = verified_retirements(
+                        root, state, refs(root, "bookmark"), state.get("candidate", state["main"]),
+                        args.retire_bookmark, preview=True)
                 print(json.dumps(report, indent=2))
                 return int(any(report["pending"].values()))
             write_state(path, state)
