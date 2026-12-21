@@ -273,7 +273,7 @@ def start_session(root: Path, path: Path) -> None:
         print("Pre-existing VCS entries detected; inspect audit and preserve unrelated work", file=sys.stderr)
 
 
-def load_session(root: Path, path: Path, *, allow_finished: bool = False) -> dict:
+def read_session_record(root: Path, path: Path) -> dict:
     state = json.loads(path.read_text(encoding="utf-8"))
     if state.get("schema_version") != 1 or state.get("root") != str(root):
         raise StateError("session belongs to a different repository or schema")
@@ -282,6 +282,11 @@ def load_session(root: Path, path: Path, *, allow_finished: bool = False) -> dic
             raise StateError("session changed outside the workflow; restore the original private record")
     else:
         print("Legacy session without checksum; verify the original baseline before resuming", file=sys.stderr)
+    return state
+
+
+def load_session(root: Path, path: Path, *, allow_finished: bool = False) -> dict:
+    state = read_session_record(root, path)
     if state.get("finished") and not allow_finished:
         raise StateError("session is already finished; start a new task")
     if load_policy(root)[:2] != (state["bookmark"], state["base"]):
@@ -469,6 +474,51 @@ def session_main(argv: list[str]) -> int:
     return 0
 
 
+def scan_residue(argv: list[str]) -> int:
+    """기존 등록과 명시한 세션을 읽기 전용으로 대조한다. 활동 여부는 판정하지 않는다."""
+    parser = argparse.ArgumentParser(description=scan_residue.__doc__)
+    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("sessions", nargs="*", type=Path)
+    args = parser.parse_args(argv)
+    root = args.repo_root.resolve()
+    errors = []
+    spaces = {}
+    trees = []
+    sessions = []
+    try:
+        if Path(jj(root, "root")).resolve() != root:
+            raise StateError("expected a workspace root")
+        spaces = {name: row for name, row in workspace_inventory(root).items()
+                  if Path(row["path"]) != root}
+    except (StateError, OSError, ValueError) as error:
+        errors.append(f"jj inventory unavailable: {error}")
+    try:
+        trees = sorted(path for path in git_worktrees(root) if Path(path) != root)
+    except (StateError, OSError, ValueError) as error:
+        errors.append(f"Git inventory unavailable: {error}")
+    for path in args.sessions:
+        try:
+            state = read_session_record(root, external_state_path(root, path))
+            owned = state["owned_paths"]
+            if not isinstance(owned, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in owned):
+                raise StateError("invalid owned paths")
+            if not isinstance(state.get("finished", False), bool):
+                raise StateError("invalid session status")
+            remaining = [p for p in owned if Path(p).exists() or Path(p).is_symlink()]
+            sessions.append({"session": str(path), "finished": state.get("finished", False),
+                             "remaining_paths": remaining})
+            if load_policy(root)[:2] != (state["bookmark"], state["base"]):
+                errors.append(f"{path}: historical VCS policy differs")
+        except (StateError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            errors.append(f"{path}: {error if isinstance(error, StateError) else 'invalid session'}")
+    review = bool(errors or spaces or trees or any(
+        not row["finished"] or row["remaining_paths"] for row in sessions))
+    print(json.dumps({"root": str(root), "review_required": review, "workspaces": spaces,
+                      "git_worktrees": trees, "sessions": sessions, "errors": errors,
+                      "session_scope": "explicit files only"}, indent=2))
+    return int(review)
+
+
 def audit_batch(argv: list[str]) -> int:
     """명시적으로 넘긴 종료 기록만 다시 읽는다. 후속 작업의 변경은 정리 권한이 아니다."""
     parser = argparse.ArgumentParser(description=audit_batch.__doc__)
@@ -500,6 +550,8 @@ def audit_batch(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "scan-residue":
+        return scan_residue(argv[1:])
     if argv and argv[0] == "audit-batch":
         return audit_batch(argv[1:])
     if argv and argv[0] in {"start", "resume", "own", "integrate", "audit", "finish"}:

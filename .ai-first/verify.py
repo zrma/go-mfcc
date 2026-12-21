@@ -98,22 +98,112 @@ def discover(root: Path) -> list[dict]:
     return defaults
 
 
+def scoped_checks(root: Path, data: dict, checks: list[dict]) -> dict[str, set[str]]:
+    # 암묵적인 디렉터리 매칭을 피하고 겹치는 규칙은 합집합으로 처리한다.
+    rules = data.get("scopes", [])
+    if not isinstance(rules, list):
+        raise VerificationError("scopes must be an array")
+    known = {check["id"] for check in checks}
+    mapping: dict[str, set[str]] = {}
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) != {"paths", "checks"}:
+            raise VerificationError("scope requires paths and checks")
+        for values in rule.values():
+            if not isinstance(values, list) or not values or not all(isinstance(v, str) and v for v in values):
+                raise VerificationError("scope requires non-empty string arrays")
+        if not set(rule["checks"]) <= known:
+            raise VerificationError("unknown scope check")
+        for name in rule["paths"]:
+            if (Path(name).as_posix() != name or any(c in name for c in "*?[]\\\0\n\r")
+                    or name == BINDING or name.startswith(".github/workflows/")):
+                raise VerificationError("scope requires exact paths outside binding and CI")
+            inside(root, name)
+            mapping.setdefault(name, set()).update(rule["checks"])
+    return mapping
+
+
+def changed_paths(root: Path, base: str) -> set[str] | None:
+    # 이름을 셸이나 revset 식으로 해석하지 않는다. 기준은 전체 커밋 ID만 받는다.
+    if not re.fullmatch(r"[a-f0-9]{40}", base):
+        return None
+    def read(*args: str) -> bytes | None:
+        return read_command(root, list(args))
+
+    if (root / ".jj").exists():
+        expr = f"({base} & ancestors(@))"
+        if read("jj", "log", "--no-graph", "-r", expr, "-T", "commit_id") != base.encode():
+            return None
+        if read("jj", "log", "--no-graph", "-r", "@ & conflicts()", "-T", "commit_id") != b"":
+            return None
+        raw = read("jj", "diff", "--from", base, "--to", "@", "-T",
+                   r'source.path().display() ++ "\0" ++ target.path().display() ++ "\0"')
+    else:
+        top = read("git", "rev-parse", "--show-toplevel")
+        if not top or Path(os.fsdecode(top).rstrip("\n")).resolve() != root.resolve():
+            return None
+        if read("git", "merge-base", "--is-ancestor", base, "HEAD") is None:
+            return None
+        if read("git", "ls-files", "-u", "-z") != b"":
+            return None
+        diff = read("git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+                    "--name-only", "-z", base, "--")
+        extra = read("git", "ls-files", "--others", "--exclude-standard", "-z")
+        if diff is None or extra is None:
+            return None
+        raw = diff + extra
+    if not raw or not raw.endswith(b"\0"):
+        return None
+    return {os.fsdecode(p) for p in raw.split(b"\0") if p}
+
+
+def scope_plan(root: Path, base: str, checks: list[dict], mapping: dict[str, set[str]]) -> dict:
+    ids = [check["id"] for check in checks]
+    paths = changed_paths(root, base) if mapping else None
+    required = set(ids)
+    if not mapping:
+        reason = "경로 규칙 없음"
+    elif not paths:
+        reason = "변경 없음 또는 기준 확인 불가"
+    elif not paths <= mapping.keys() or any((root / p).is_symlink() for p in paths):
+        reason = "미분류 변경 포함"
+    else:
+        required = set().union(*(mapping[p] for p in paths))
+        reason = "경로별 필수 검사 합집합"
+    return {"base": base, "mode": "full" if required == set(ids) else "scoped",
+            "reason": reason, "required": [name for name in ids if name in required],
+            "excluded": [name for name in ids if name not in required]}
+
+
+def verdict(results: list[dict], stale: bool, scope: dict | None) -> str:
+    if stale:
+        return "stale"
+    if scope and scope["mode"] == "scoped":
+        if all(c["status"] == ("passed" if c["id"] in scope["required"] else "not_run") for c in results):
+            return "scoped_passed"
+        return "incomplete"
+    return "passed" if all(c["status"] == "passed" for c in results) else "incomplete"
+
+
 def load_checks(root: Path) -> list[dict] | None:
+    return load_binding(root)[0]
+
+
+def load_binding(root: Path) -> tuple[list[dict] | None, dict[str, set[str]]]:
     path = inside(root, BINDING)
     if not path.exists():
-        return None
+        return None, {}
     try:
         data = tomllib.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise VerificationError("invalid verification binding") from error
-    if set(data) != {"schema_version", "checks"} or data.get("schema_version") != SCHEMA:
-        raise VerificationError("binding requires schema_version=1 and checks only")
+    if set(data) - {"scopes"} != {"schema_version", "checks"} or data.get("schema_version") != SCHEMA:
+        raise VerificationError("binding requires schema_version=1 and checks with optional scopes")
     if not isinstance(data["checks"], list) or not data["checks"]:
         raise VerificationError("binding requires at least one check")
     checks = [check_definition(value) for value in data["checks"]]
     if len({c["id"] for c in checks}) != len(checks):
         raise VerificationError("duplicate check id")
-    return checks
+    return checks, scoped_checks(root, data, checks)
 
 
 def bind(root: Path, selected: list[str]) -> dict:
@@ -195,9 +285,14 @@ def snapshot(root: Path) -> dict:
     return {"vcs": vcs, "revision": revision, "content_sha256": digest.hexdigest(), "file_count": len(set(names))}
 
 
-def plan(root: Path) -> dict:
-    checks = load_checks(root)
-    return {"schema_version": SCHEMA, "status": "ready" if checks else "unbound", "checks": checks or [], "candidates": [] if checks else discover(root), "limitations": LIMITS}
+def plan(root: Path, base: str | None = None) -> dict:
+    checks, mapping = load_binding(root)
+    result = {"schema_version": SCHEMA, "status": "ready" if checks else "unbound", "checks": checks or [], "candidates": [] if checks else discover(root), "limitations": LIMITS}
+
+
+    if base is not None and checks:
+        result["scope"] = scope_plan(root, base, checks, mapping)
+    return result
 
 
 def execute(check: dict, root: Path) -> dict:
@@ -229,8 +324,11 @@ def execute(check: dict, root: Path) -> dict:
     return {"id": check["id"], "coverage": check["coverage"], "status": status, "exit_code": code, "elapsed_seconds": round(time.monotonic() - start, 3)}
 
 
-def run(root: Path, selected: list[str] | None = None) -> dict:
-    checks = load_checks(root)
+def run(root: Path, selected: list[str] | None = None, base: str | None = None) -> dict:
+    if selected and base is not None:
+        raise VerificationError("--select and --base are mutually exclusive")
+    before = snapshot(root)
+    checks, mapping = load_binding(root)
     if not checks:
         raise VerificationError("no binding; inspect --plan and choose --bind before --run")
     ids = {c["id"] for c in checks}
@@ -238,7 +336,9 @@ def run(root: Path, selected: list[str] | None = None) -> dict:
         raise VerificationError("unknown or duplicate selected check")
     started_at = datetime.now(timezone.utc).isoformat()
     start = time.monotonic()
-    before = snapshot(root)
+    scope = scope_plan(root, base, checks, mapping) if base is not None else None
+    if scope:
+        selected = scope["required"]
     results = []
     interrupted = False
     for check in checks:
@@ -250,8 +350,8 @@ def run(root: Path, selected: list[str] | None = None) -> dict:
             interrupted = result["status"] == "interrupted"
     after = snapshot(root)
     stale = before != after
-    status = "stale" if stale else "passed" if all(r["status"] == "passed" for r in results) else "incomplete"
-    return {"schema_version": SCHEMA, "kind": "ai-first-verification", "status": status, "started_at": started_at, "elapsed_seconds": round(time.monotonic() - start, 3), "started_source": before, "finished_source": after, "environment": {"os": platform.system(), "python": platform.python_version()}, "checks": results, "limitations": LIMITS}
+    status = verdict(results, stale, scope)
+    return {**({"scope": scope} if scope else {}), "schema_version": SCHEMA, "kind": "ai-first-verification", "status": status, "started_at": started_at, "elapsed_seconds": round(time.monotonic() - start, 3), "started_source": before, "finished_source": after, "environment": {"os": platform.system(), "python": platform.python_version()}, "checks": results, "limitations": LIMITS}
 
 
 def inspect_report(root: Path, path: Path) -> dict:
@@ -262,7 +362,7 @@ def inspect_report(root: Path, path: Path) -> dict:
         checks = report["checks"]
         if not isinstance(checks, list) or not checks or not all(isinstance(c, dict) and c.get("status") in {"passed", "failed", "skipped", "unavailable", "timeout", "interrupted", "not_run"} for c in checks):
             raise ValueError
-        expected = load_checks(root)
+        expected, mapping = load_binding(root)
         if not expected or [(c["id"], c["coverage"]) for c in checks] != [(c["id"], c["coverage"]) for c in expected]:
             raise ValueError
         for check, definition in zip(checks, expected):
@@ -274,16 +374,20 @@ def inspect_report(root: Path, path: Path) -> dict:
             if status == "failed" and (type(code) is not int or code == 0):
                 raise ValueError
         stale = report["started_source"] != report["finished_source"] or snapshot(root) != report["finished_source"]
+        scope = report.get("scope")
+        if scope is not None and not stale:
+            if not isinstance(scope, dict) or scope != scope_plan(root, scope["base"], expected, mapping):
+                raise ValueError
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise VerificationError("invalid report or report does not match current binding") from error
-    report["status"] = "stale" if stale else "passed" if all(c["status"] == "passed" for c in checks) else "incomplete"
+    report["status"] = verdict(checks, stale, scope)
     return report
 
 
 def summary(result: dict) -> str:
     labels = {
         "ready": "검사 계획", "unbound": "연결된 검사 없음 · 아래는 후보", "bound": "검사 연결 완료",
-        "passed": "통과", "incomplete": "검증 미완료", "stale": "소스 변경으로 결과 무효 · 다시 검증하세요",
+        "scoped_passed": "변경 범위 통과", "passed": "통과", "incomplete": "검증 미완료", "stale": "소스 변경으로 결과 무효 · 다시 검증하세요",
         "failed": "실패", "skipped": "건너뜀", "unavailable": "실행 불가",
         "timeout": "시간 초과", "interrupted": "중단", "not_run": "미실행",
     }
@@ -296,7 +400,13 @@ def summary(result: dict) -> str:
         passed = sum(c["status"] == "passed" for c in checks)
         title += f" · 개별 검사 {passed}/{len(checks)} 통과"
     lines = [title]
+    scope = result.get("scope")
+    if scope:
+        lines.append(("전체" if scope["mode"] == "full" else "변경 범위") + " · " + scope["reason"])
     for check in checks:
+        if scope and check["id"] in scope["excluded"]:
+            lines.append(f"- {check['id']} · 범위 제외 · {' / '.join(check['coverage'])}")
+            continue
         detail = labels[check["status"]] if "status" in check else " ".join(check["argv"])
         if check.get("exit_code"):
             detail += f" (종료 코드 {check['exit_code']})"
@@ -313,6 +423,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     actions.add_argument("--bind", nargs="+", metavar="CANDIDATE")
     actions.add_argument("--run", action="store_true")
     actions.add_argument("--report", type=Path, metavar="FILE")
+    parser.add_argument("--base", help="compare with a full ancestor commit ID, otherwise run all checks")
     parser.add_argument("--select", nargs="+", metavar="CHECK")
     parser.add_argument("--output", type=Path, help="new report file outside the repository")
 
@@ -322,6 +433,8 @@ def dispatch(arguments: argparse.Namespace) -> int:
     try:
         if not root.is_dir():
             raise VerificationError("repository root does not exist")
+        if arguments.base is not None and not (arguments.plan or arguments.run):
+            raise VerificationError("--base requires --plan or --run")
         if arguments.select and not arguments.run:
             raise VerificationError("--select requires --run")
         if arguments.output and not arguments.run:
@@ -333,13 +446,13 @@ def dispatch(arguments: argparse.Namespace) -> int:
             if not output.parent.is_dir():
                 raise VerificationError("output parent directory must exist")
         if arguments.plan:
-            result = plan(root)
+            result = plan(root, arguments.base)
         elif arguments.bind:
             result = bind(root, arguments.bind)
         elif arguments.report:
             result = inspect_report(root, arguments.report)
         else:
-            result = run(root, arguments.select)
+            result = run(root, arguments.select, arguments.base)
         encoded = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
         if arguments.output:
             with arguments.output.open("x", encoding="utf-8") as handle:
@@ -348,7 +461,7 @@ def dispatch(arguments: argparse.Namespace) -> int:
             print(summary(result))
         else:
             print(encoded, end="")
-        return 0 if result["status"] in {"ready", "unbound", "bound", "passed"} else 1
+        return 0 if result["status"] in {"ready", "unbound", "bound", "passed", "scoped_passed"} else 1
     except (VerificationError, OSError) as error:
         print(f"검증 오류 · {error}" if arguments.summary else json.dumps({"status": "error", "error": str(error)}))
         return 2

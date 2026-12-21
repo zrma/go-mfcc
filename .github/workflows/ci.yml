@@ -18,11 +18,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Select required checks
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eu
+          mode=full
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || { [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" = push ]; }; then
+            plan=$(python3 .ai-first/verify.py --plan --base "$BASE_SHA")
+            mode=$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["scope"]["mode"])')
+          fi
+          case "$mode" in full|scoped) ;; *) exit 1 ;; esac
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = scoped ]; then
+            python3 .ai-first/verify.py --run --base "$BASE_SHA" --summary
+          fi
+
       - name: Set up Go
+        if: steps.scope.outputs.mode == 'full'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
       - name: Run canonical checks
+        if: steps.scope.outputs.mode == 'full'
         run: scripts/check.sh
