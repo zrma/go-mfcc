@@ -15,7 +15,12 @@ repository의 native runner와 acceptance 자료는 제품별 판단 근거를 �
    `--output <private-report>`를 사용한다. output은 repository 밖의 새 파일이어야 한다.
 3. 사람이 읽는 결과에는 `--summary`를 사용한다. 전체 판정, 실패·미실행 범위와 필요한 후속 조치를 먼저 알린다.
    check별 status, coverage와 native 출력의 test count/skip을 읽는다. 내부 skip을 exit 0으로
-   숨기는 runner의 passed를 full gate로 보고하지 않는다. 미선택 check의 not_run은 정상이다.
+   숨기는 runner의 passed를 full gate로 보고하지 않는다. `not_run`은 실행 당시의 `--select` 목록과
+   앞선 `interrupted` 여부를 대조해 의도한 제외와 중단으로 놓친 검사를 구분한다.
+   소스가 바뀌면 `stale`이 우선하므로 변경 후 다시 검증한다. 소스가 그대로이면
+   선택한 검사가 모두 통과해도 미선택 검사가 남을 때 전체는 `incomplete`이고 종료 코드는 1이다.
+   선택 범위의 통과와 남은 범위를 함께 보고하고, 완료에 필요한 누락 검사를
+   실행한다. 전체 통과가 필요하면 선택 없이 다시 실행한다.
 4. 기존 결과는 `--report <private-report>`로 source와 binding freshness를 확인한다.
    ignored dependency, 외부 상태와 실행 환경의 동일성은 이 검사로 보증하지 않는다.
 5. native spec의 acceptance와 coverage를 대조하고, runner 밖의 사용자 시나리오는 기존
