@@ -1,7 +1,7 @@
 schema_version = 1
-framework_version = "1.12.0"
+framework_version = "1.12.1"
 source_kind = "release"
-source_revision = "v1.12.0"
+source_revision = "v1.12.1"
 profiles = ["vcs-jj", "public-repository", "openai-agent-guidance", "verification", "vcs-closeout"]
 
 [project]

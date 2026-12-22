@@ -239,6 +239,18 @@ def verify_interface(root: Path, lock: dict[str, object]) -> list[str]:
 
 def verify_active_work(root: Path) -> list[str]:
     failures: list[str] = []
+    # VCS에는 빈 디렉터리가 남지 않으므로 로컬 작업 트리도 확인한다.
+    for packet in sorted((root / "docs").glob("todo-*")):
+        if packet.is_symlink() or not packet.is_dir():
+            continue
+        try:
+            if not any(packet.iterdir()):
+                failures.append(
+                    f"empty active-work directory: {packet.relative_to(root).as_posix()} "
+                    "(remove with rmdir after closeout)"
+                )
+        except OSError as error:
+            failures.append(f"cannot inspect active-work directory {packet.name}: {error}")
     for pattern in ACTIVE_WORK_GLOBS:
         for path in sorted(root.glob(pattern)):
             if not path.is_file():
